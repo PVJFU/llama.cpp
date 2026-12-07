@@ -1025,7 +1025,27 @@ void llama_moe_stream::worker_loop(int32_t wid) {
     GGML_ASSERT(staging != nullptr);
 
     while (!q_demand.empty()) {
+        std::vector<std::pair<ggml_backend_dev_t, ggml_backend_t>> backends;
+        auto backend_for = [&](ggml_backend_buffer_t buf) -> ggml_backend_t {
+            ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(buf);
+            ggml_backend_dev_t         dev  = ggml_backend_buft_get_device(buft);
+            if (dev == nullptr || ggml_backend_dev_buffer_type(dev) != buft) {
+                return nullptr;
+            }
+            for (const auto & b : backends) {
+                if (b.first == dev) {
+                    return b.second;
+                }
+            }
+            ggml_backend_t be = ggml_backend_dev_init(dev, nullptr);
+            backends.emplace_back(dev, be);
+            return be;
+        };
+
         std::vector<llama_moe_stream_work> batch;
+        std::vector<uint8_t>               batch_ok;
+
+        std::unique_lock<std::mutex> lk(mtx);
 
         // --- collect batch under the lock ---
         while (!q_demand.empty()) {
