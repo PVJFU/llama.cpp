@@ -16,13 +16,20 @@
 
 #ifdef _WIN32
 #include <malloc.h>
+#define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <psapi.h>
+#include <io.h>
 #else
 #include <fcntl.h>
 #include <unistd.h>
 #endif
 
 static const uint32_t MOE_STREAM_IO_THREADS_DEFAULT = 9;
-static const uint32_t MOE_STREAM_IO_THREADS_MAX     = 18;
+static const uint32_t MOE_STREAM_IO_THREADS_MAX     = 32;
 static const int64_t  MOE_STREAM_HOT_DECAY_TOKENS   = 64;
 
 // O_DIRECT alignment: 4096 is a multiple of any device logical block size (512/4096), so it is
@@ -62,22 +69,74 @@ static void moe_aligned_free(void * p) {
 #endif
 }
 
+#ifdef _WIN32
+// positional read on a Windows HANDLE; see the note in llama_moe_stream_pread
+static bool llama_moe_stream_win_pread(void * handle, void * dst, size_t len, uint64_t offs) {
+    const HANDLE h = (HANDLE) handle;
+    uint8_t *    p = (uint8_t *) dst;
+    while (len > 0) {
+        OVERLAPPED ov = {};
+        ov.Offset     = (DWORD) (offs & 0xffffffffull);
+        ov.OffsetHigh = (DWORD) (offs >> 32);
+
+        DWORD       got  = 0;
+        const DWORD want = (DWORD) std::min<size_t>(len, 32u*1024*1024);
+        if (!ReadFile(h, p, want, &got, &ov) || got == 0) {
+            return false;
+        }
+        p    += got;
+        offs += got;
+        len  -= got;
+    }
+    return true;
+}
+
+// FILE_FLAG_NO_BUFFERING read: the bytes land in staging without passing through the page cache,
+// so this read neither hits nor fills the OS-page-cache L2. Offset, length and buffer must all be
+// sector-aligned, hence the head/tail padding - the caller's staging has 2*ALIGN of slack for it.
+static const uint8_t * llama_moe_stream_pread_nb(void * handle, uint8_t * staging, size_t len, size_t offs) {
+    const size_t a     = MOE_STREAM_DIRECT_ALIGN;
+    const size_t aoffs = offs & ~(a - 1);
+    const size_t head  = offs - aoffs;
+    const size_t total = ((head + len + a - 1)/a)*a;
+    if (!llama_moe_stream_win_pread(handle, staging, total, aoffs)) {
+        return nullptr;
+    }
+    return staging + head;
+}
+#endif
+
 // read len bytes at file offset offs into staging (thread-safe positional read); staging must have
 // room for len (+ 2*MOE_STREAM_DIRECT_ALIGN when direct). returns a pointer to the len bytes
 // within staging, or nullptr on failure
-static const uint8_t * llama_moe_stream_pread(llama_file & file, uint8_t * staging, size_t len, size_t offs, bool direct) {
+static const uint8_t * llama_moe_stream_pread(llama_file & file, uint8_t * staging, size_t len, size_t offs, bool direct, bool serialize = false) {
 #ifdef _WIN32
     GGML_UNUSED(direct);
-    // no positional read primitive; serialize the seek+read pairs
-    static std::mutex io_mtx;
-    std::lock_guard<std::mutex> lock(io_mtx);
-    try {
-        file.seek(offs, SEEK_SET);
-        file.read_raw(staging, len);
-        return staging;
-    } catch (...) {
+    // ReadFile honours the offset in OVERLAPPED even on a synchronous handle, and leaves the
+    // shared file pointer out of it, so this is a real positional read: no seek, no lock, and
+    // n_io_threads loads actually run concurrently. The seek+read pair this replaces needed a
+    // global mutex, which pinned every expert load to queue depth 1 - measured on this drive,
+    // the 490 KiB/879 KiB expert slabs run at ~1.0 GB/s at depth 1 and ~2.8 GB/s at depth 4.
+    if (serialize) {
+        static std::mutex io_mtx;
+        std::lock_guard<std::mutex> lock(io_mtx);
+        try {
+            file.seek(offs, SEEK_SET);
+            file.read_raw(staging, len);
+            return staging;
+        } catch (...) {
+            return nullptr;
+        }
+    }
+
+    const HANDLE h = (HANDLE) _get_osfhandle(file.file_id());
+    if (h == INVALID_HANDLE_VALUE) {
         return nullptr;
     }
+    if (!llama_moe_stream_win_pread(h, staging, len, offs)) {
+        return nullptr;
+    }
+    return staging;
 #else
     const int fd = file.file_id();
 
@@ -154,19 +213,96 @@ llama_moe_stream::llama_moe_stream(uint32_t n_layer, uint32_t n_slots, int32_t n
     this->n_io_threads = std::min<int32_t>(this->n_io_threads, MOE_STREAM_IO_THREADS_MAX);
 
     debug         = std::getenv("LLAMA_MOE_STREAM_DEBUG") != nullptr;
+
+    if (const char * e = std::getenv("LLAMA_MOE_STREAM_ADMIT")) {
+        long long lo = 0, hi = -1;
+        if (sscanf(e, "%lld:%lld", &lo, &hi) >= 1) {
+            admit_lo = lo > 0 ? (uint32_t) lo : 0;
+            admit_hi = hi > 0 ? (uint32_t) hi : UINT32_MAX;
+        }
+    }
+    // Reproduces the pre-fix behaviour - every worker through handle set 0 - so the cost of
+    // the shared synchronous file object can be A/B'd on one binary. See bench/qd.py.
+    if (const char * e = std::getenv("LLAMA_MOE_STREAM_ONE_HANDLE")) {
+        one_handle = atoi(e) != 0;
+    }
+    if (const char * e = std::getenv("LLAMA_MOE_STREAM_ASYNC_UP")) {
+        async_upload = atoi(e) != 0;
+    }
+    if (const char * e = std::getenv("LLAMA_MOE_STREAM_PINNED")) {
+        use_pinned_staging = atoi(e) != 0;
+    }
+    if (const char * e = std::getenv("LLAMA_MOE_STREAM_MMAP_COPY")) {
+        use_mmap_copy = atoi(e) != 0;
+    }
+    if (const char * e = std::getenv("LLAMA_MOE_STREAM_RANDOM_ACCESS")) {
+        use_random_access = atoi(e) != 0;
+    }
+    if (const char * e = std::getenv("LLAMA_MOE_STREAM_TRACE")) {
+        trace = fopen(e, "wb");
+        if (trace == nullptr) {
+            LLAMA_LOG_WARN("%s: cannot open trace file %s\n", __func__, e);
+        }
+    }
+    if (const char * e = std::getenv("LLAMA_MOE_STREAM_SPLIT_WEIGHTS")) {
+        split_weights = atoi(e) != 0;
+    }
+    if (const char * e = std::getenv("LLAMA_MOE_STREAM_L2_DIRECT")) {
+        l2_direct = atoi(e) != 0;
+    }
+    if (const char * e = std::getenv("LLAMA_MOE_STREAM_L2_PIN")) {
+        l2_pin = atoi(e) != 0;
+    }
+    if (const char * e = std::getenv("LLAMA_MOE_STREAM_SERIAL_IO")) {
+        serial_io = atoi(e) != 0;
+        if (serial_io) {
+            use_mmap_copy     = false;
+            use_random_access = false;
+        }
+    }
+    if (debug) {
+        dbg_every = 48*32;
+    }
     use_direct_io = direct;
 }
 
 // stop and join the I/O workers before the cache buffers and files they use are destroyed
 llama_moe_stream::~llama_moe_stream() {
+    save_heat();
+
     {
         std::lock_guard<std::mutex> lock(mtx);
         shutting_down = true;
         q_demand.clear();
     }
     cv_work.notify_all();
+    cv_upload.notify_all();
     for (auto & w : workers) {
         w.join();
+    }
+    if (uploader.joinable()) {
+        uploader.join();
+    }
+    free_staging_pool();
+
+#ifdef _WIN32
+    for (const auto * v : { &h_nobuf, &h_rand }) {
+        for (const auto & per_file : *v) {
+            for (void * h : per_file) {
+                if (h != nullptr) {
+                    CloseHandle((HANDLE) h);
+                }
+            }
+        }
+    }
+#endif
+    h_nobuf.clear();
+    h_rand.clear();
+    close_hot_file();
+
+    if (trace != nullptr) {
+        fclose(trace);
+        trace = nullptr;
     }
 }
 
@@ -216,9 +352,11 @@ ggml_tensor * llama_moe_stream::create_cache_tensor(
         sl->slot_expert  .resize(n_slots, -1);
         sl->slot_state   .resize(n_slots, LLAMA_MOE_STREAM_SLOT_EMPTY);
         sl->slot_claimed .resize(n_slots, 0);
+        sl->slot_done    .resize(n_slots, 0);
         sl->slot_gen     .resize(n_slots, 0);
         sl->slot_last_use.resize(n_slots, 0);
         sl->route_hotness.resize(n_expert, 0);
+        sl->route_total.resize(n_expert, 0);
         sl->seen         .resize(n_expert, 0);
         sl->keep         .resize(n_slots, 0);
     }
@@ -232,6 +370,33 @@ ggml_tensor * llama_moe_stream::create_cache_tensor(
 }
 
 void llama_moe_stream::alloc_bufs(bool no_alloc) {
+    // The split issue/wait upload entry points, if this backend has them. They are looked up
+    // through the registry because the CUDA backend is a separately loaded module.
+    for (const auto & [buft, ctx_ptr] : ctxs) {
+        ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+        if (dev == nullptr) {
+            continue;
+        }
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+        if (reg == nullptr) {
+            continue;
+        }
+        auto * a = (void (*)(ggml_tensor *, const void *, size_t, size_t))
+                   ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_h2d_async");
+        auto * y = (void (*)(void)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_h2d_sync");
+        if (host_lock == nullptr) {
+            host_lock = (bool (*)(void *, size_t))
+                        ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_host_lock");
+            host_unlock = (void (*)(void *))
+                        ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_host_unlock");
+        }
+        if (a != nullptr && y != nullptr) {
+            h2d_async = a;
+            h2d_sync  = y;
+            break;
+        }
+    }
+
     for (auto & [buft, ctx_ptr] : ctxs) {
         ggml_context * ctx = ctx_ptr.get();
         if (ggml_get_first_tensor(ctx) == nullptr) {
@@ -255,6 +420,15 @@ void llama_moe_stream::alloc_bufs(bool no_alloc) {
 
         LLAMA_LOG_INFO("%s: %12s expert cache size = %8.2f MiB (%u slots per layer)\n",
                 __func__, ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf) / 1024.0 / 1024.0, n_slots);
+        if (debug) {
+            fprintf(stderr, "moe stream: %s cache %.2f MiB, %u slots/layer, slab %zu KiB, io threads %d, admit %u:%u, pinned %d, randacc %d\n",
+                    ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf) / 1024.0 / 1024.0,
+                    n_slots, max_nb_expert/1024, n_io_threads, admit_lo, admit_hi,
+                    (int) use_pinned_staging, (int) use_random_access);
+            fprintf(stderr, "moe stream: async upload %s\n",
+                    (async_upload && h2d_async != nullptr) ? "on" : "off");
+            fflush(stderr);
+        }
     }
 }
 
@@ -273,6 +447,53 @@ void llama_moe_stream::open_files(const std::vector<std::string> & paths) {
     };
 
     open_all(use_direct_io);
+
+#ifdef _WIN32
+    // One handle per I/O worker per file. A synchronous Windows file object serializes every
+    // ReadFile issued through it, so sharing one handle across the workers pins the drive to
+    // queue depth 1 - see the note on h_rand in the header and bench/qd.py for the measurement.
+    auto open_extra = [&](DWORD flags, std::vector<std::vector<void *>> & out, const char * what) {
+        const size_t n_sets = (size_t) (n_io_threads > 0 ? n_io_threads : 1);
+        out.assign(n_sets, std::vector<void *>(paths.size(), nullptr));
+        bool ok = true;
+        for (size_t w = 0; w < n_sets && ok; w++) {
+            for (size_t i = 0; i < paths.size(); i++) {
+                const int wlen = MultiByteToWideChar(CP_UTF8, 0, paths[i].c_str(), -1, nullptr, 0);
+                std::wstring wpath(wlen > 0 ? wlen - 1 : 0, 0);
+                if (wlen > 0) {
+                    MultiByteToWideChar(CP_UTF8, 0, paths[i].c_str(), -1, wpath.data(), wlen);
+                }
+                HANDLE h = CreateFileW(wpath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                        OPEN_EXISTING, flags, nullptr);
+                if (h == INVALID_HANDLE_VALUE) {
+                    LLAMA_LOG_WARN("%s: cannot open %s for %s, falling back\n", __func__, paths[i].c_str(), what);
+                    ok = false;
+                    break;
+                }
+                out[w][i] = (void *) h;
+            }
+        }
+        if (!ok) {
+            for (auto & per_file : out) {
+                for (void * p : per_file) {
+                    if (p != nullptr) {
+                        CloseHandle((HANDLE) p);
+                    }
+                }
+            }
+            out.clear();
+            return;
+        }
+        LLAMA_LOG_INFO("%s: %zu handle sets x %zu files for %s\n", __func__, out.size(), paths.size(), what);
+    };
+
+    if (admit_lo > 0 || admit_hi < UINT32_MAX) {
+        open_extra(FILE_FLAG_NO_BUFFERING | FILE_FLAG_RANDOM_ACCESS, h_nobuf, "page-cache admission");
+    }
+    if (use_random_access) {
+        open_extra(FILE_FLAG_RANDOM_ACCESS, h_rand, "random-access reads");
+    }
+#endif
 
     // fall back to buffered when O_DIRECT is unusable: either the open did not honor it (macOS,
     // Windows, unsupported filesystems), or it opened but a probe read fails (some network/overlay
@@ -304,6 +525,290 @@ void llama_moe_stream::open_files(const std::vector<std::string> & paths) {
         n_streamed += sl != nullptr;
     }
     hot_decay_interval = MOE_STREAM_HOT_DECAY_TOKENS * n_streamed;
+
+    if (const char * e = std::getenv("LLAMA_MOE_STREAM_HOT")) {
+        hot_path = e;
+        open_hot_file();
+    }
+    if (const char * e = std::getenv("LLAMA_MOE_STREAM_HEAT")) {
+        heat_path = e;
+    }
+    if (const char * e = std::getenv("LLAMA_MOE_STREAM_WARM_GB")) {
+        warm_extra_gb = atof(e);
+    }
+    // Drop the loader's footprint from the working set.
+    //
+    // The non-expert weights (4.21 GiB here) are read through the mmap at load, copied to VRAM
+    // and never touched again, but they stay in this process's working set as active pages, so
+    // the page cache - which is the only L2 the expert stream has - is that much smaller.
+    // EmptyWorkingSet moves them to the standby list, where they are ordinary reclaimable cache
+    // and the oldest thing on it, so expert slabs get the space instead. Pages that are still
+    // wanted come back as soft faults off standby, which cost no I/O.
+#ifdef _WIN32
+    if (const char * e = std::getenv("LLAMA_MOE_STREAM_TRIM")) {
+        if (atoi(e) == 0) {
+            goto no_trim;
+        }
+    }
+    {
+        PROCESS_MEMORY_COUNTERS before = {}, after = {};
+        before.cb = after.cb = sizeof(PROCESS_MEMORY_COUNTERS);
+        GetProcessMemoryInfo(GetCurrentProcess(), &before, sizeof(before));
+        if (EmptyWorkingSet(GetCurrentProcess())) {
+            GetProcessMemoryInfo(GetCurrentProcess(), &after, sizeof(after));
+            LLAMA_LOG_INFO("%s: working set trimmed %.2f -> %.2f GiB\n", __func__,
+                    before.WorkingSetSize/1073741824.0, after.WorkingSetSize/1073741824.0);
+        }
+    }
+no_trim:;
+#endif
+
+    if (!heat_path.empty()) {
+        heat_save_every = 256 * n_streamed; // ~256 tokens
+        warm_from_heat();
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// Heat-ranked host-RAM L2 for streamed expert slabs.
+//
+// The device cache (L1) is capped by VRAM. Without this, every L1 miss goes to
+// the GGUF file. On a consumer NVMe that is ~1.1 GB/s at expert granularity,
+// while a host->device copy runs at PCIe speed (~12 GB/s on gen3 x16), so an
+// L2 hit replaces a disk read with a copy an order of magnitude faster.
+//
+// The OS page cache is an accidental L2, but it evicts by LRU over every page
+// of the file (including the multi-GiB per-layer embedding table). This tier
+// holds expert slabs only and evicts the coldest by decaying access heat.
+//
+// Enable with LLAMA_MOE_STREAM_L2_GB=<n>. Disabled (0) by default.
+// Host-RAM L2 for streamed expert slabs, and the staging buffer at the same time.
+//
+// The tier only pays off if it adds no copy: a slab is read from the GGUF straight into its arena
+// entry, and uploaded to the device from there. An L2 hit is then one DMA out of host RAM, and an
+// L2 miss is one read plus that same DMA - exactly what the no-L2 path costs, so the arena is free
+// except for the RAM it takes from the OS page cache.
+//
+// Capacity is the whole game here, and an explicit tier can rank by route hotness where the page
+// cache only sees LRU over a 76 GiB file. Enable with LLAMA_MOE_STREAM_L2_GB=<n>, default off.
+struct moe_l2_cache {
+    struct pool {
+        size_t    slab = 0; // bytes per entry, rounded up for sector-aligned reads
+        size_t    len  = 0; // useful bytes
+        uint32_t  n    = 0;
+        uint8_t * base = nullptr;
+
+        std::vector<uint64_t> key;
+        std::vector<uint8_t>  valid; // 0 while a reservation is still being read
+        std::vector<uint8_t>  ref;   // CLOCK reference bit
+        std::vector<uint16_t> pin;   // uploads in flight, never evicted
+
+        std::unordered_map<uint64_t, uint32_t> map;
+
+        uint32_t hand = 0;
+        uint32_t used = 0;
+    };
+
+    std::mutex            mtx;
+    uint8_t *             arena       = nullptr;
+    ggml_backend_buffer_t pinned_buf  = nullptr; // non-null when the arena is pinned
+    size_t                arena_bytes = 0;
+    std::vector<pool> pools;
+    uint64_t          hits = 0, misses = 0;
+    bool              ready = false;
+
+    static size_t align_up(size_t v, size_t a) { return (v + a - 1) & ~(a - 1); }
+
+    // pinned_buft, when given, makes the arena pinned host memory, so a hit can be uploaded
+    // with a direct DMA instead of being copied into the staging buffer first
+    void init(const std::vector<size_t> & sizes, ggml_backend_buffer_type_t pinned_buft) {
+        std::lock_guard<std::mutex> lk(mtx);
+        if (ready) {
+            return;
+        }
+        ready = true;
+
+        const char * e  = getenv("LLAMA_MOE_STREAM_L2_GB");
+        const double gb = e ? atof(e) : 0.0;
+        if (gb <= 0.0 || sizes.empty()) {
+            return;
+        }
+
+        // budget whole experts: an expert is only useful with all of its weights resident
+        size_t per_expert = 0;
+        for (size_t s : sizes) {
+            per_expert += align_up(s, MOE_STREAM_DIRECT_ALIGN);
+        }
+        if (per_expert == 0) {
+            return;
+        }
+
+        const size_t n_entries = (size_t) (gb * 1024.0*1024.0*1024.0) / per_expert;
+        if (n_entries == 0) {
+            return;
+        }
+
+        arena_bytes = n_entries * per_expert;
+        if (pinned_buft != nullptr) {
+            pinned_buf = ggml_backend_buft_alloc_buffer(pinned_buft, arena_bytes);
+            if (pinned_buf != nullptr) {
+                arena = (uint8_t *) ggml_backend_buffer_get_base(pinned_buf);
+                if (((uintptr_t) arena) % MOE_STREAM_DIRECT_ALIGN != 0) {
+                    ggml_backend_buffer_free(pinned_buf);
+                    pinned_buf = nullptr;
+                    arena      = nullptr;
+                }
+            }
+        }
+        if (arena == nullptr) {
+            // WDDM can refuse a pinning this large; a pageable arena still works, it just
+            // costs the extra copy
+            arena = (uint8_t *) moe_aligned_alloc(arena_bytes);
+        }
+        if (arena == nullptr) {
+            arena_bytes = 0;
+            return;
+        }
+
+        uint8_t * p = arena;
+        pools.resize(sizes.size());
+        for (size_t i = 0; i < sizes.size(); i++) {
+            auto & pl = pools[i];
+            pl.len  = sizes[i];
+            pl.slab = align_up(sizes[i], MOE_STREAM_DIRECT_ALIGN);
+            pl.n    = (uint32_t) n_entries;
+            pl.base = p;
+            p      += (size_t) n_entries * pl.slab;
+            pl.key  .assign(n_entries, 0);
+            pl.valid.assign(n_entries, 0);
+            pl.ref  .assign(n_entries, 0);
+            pl.pin  .assign(n_entries, 0);
+            pl.map.reserve(n_entries * 2);
+        }
+
+        LLAMA_LOG_INFO("%s: MoE L2 host cache: %.2f GiB, %zu experts\n",
+                __func__, (double) arena_bytes/(1024.0*1024.0*1024.0), n_entries);
+        fprintf(stderr, "moe stream: L2 host cache %.2f GiB, %zu experts, %zu pools, %s\n",
+                (double) arena_bytes/(1024.0*1024.0*1024.0), n_entries, pools.size(),
+                pinned_buf != nullptr ? "pinned (uploads DMA from the arena)" : "pageable");
+        fflush(stderr);
+    }
+
+    bool enabled()   const { return arena != nullptr; }
+    bool is_pinned() const { return pinned_buf != nullptr; }
+
+    pool * pool_for(size_t len) {
+        for (auto & pl : pools) {
+            if (pl.len == len) {
+                return &pl;
+            }
+        }
+        return nullptr;
+    }
+
+    // a pinned entry: the slab stays put until release(), so the caller can read into it and
+    // upload out of it with the lock dropped
+    struct ref_t {
+        uint8_t * ptr  = nullptr;
+        pool *    pl   = nullptr;
+        uint32_t  idx  = 0;
+        bool      fill = false; // true when the caller must still read the bytes in
+    };
+
+    // resident entry for key, or a reserved empty one to read into
+    ref_t acquire(uint64_t key, size_t len) {
+        ref_t r;
+        if (arena == nullptr) {
+            return r;
+        }
+        std::lock_guard<std::mutex> lk(mtx);
+        pool * pl = pool_for(len);
+        if (pl == nullptr) {
+            return r;
+        }
+
+        auto it = pl->map.find(key);
+        if (it != pl->map.end()) {
+            const uint32_t i = it->second;
+            if (!pl->valid[i]) {
+                return r; // someone else is still reading it, use the plain path
+            }
+            pl->ref[i] = 1;
+            pl->pin[i]++;
+            hits++;
+            return { pl->base + (size_t) i*pl->slab, pl, i, false };
+        }
+        misses++;
+
+        uint32_t idx;
+        if (pl->used < pl->n) {
+            idx = pl->used++;
+        } else {
+            // CLOCK: one second chance per entry, then take it
+            uint32_t guard = 0;
+            for (;; pl->hand = (pl->hand + 1) % pl->n) {
+                const uint32_t h = pl->hand;
+                if (pl->pin[h] == 0 && pl->valid[h]) {
+                    if (pl->ref[h] == 0) {
+                        idx = h;
+                        pl->hand = (h + 1) % pl->n;
+                        break;
+                    }
+                    pl->ref[h] = 0;
+                }
+                if (++guard > 4u*pl->n) {
+                    return r; // nothing evictable right now
+                }
+            }
+            pl->map.erase(pl->key[idx]);
+        }
+
+        pl->key[idx]   = key;
+        pl->valid[idx] = 0;
+        pl->ref[idx]   = 1;
+        pl->pin[idx]   = 1;
+        pl->map[key]   = idx;
+        return { pl->base + (size_t) idx*pl->slab, pl, idx, true };
+    }
+
+    // ok=false on a failed read: drop the reservation so the entry does not serve garbage
+    void release(const ref_t & r, bool ok) {
+        if (r.pl == nullptr) {
+            return;
+        }
+        std::lock_guard<std::mutex> lk(mtx);
+        if (r.fill) {
+            if (ok) {
+                r.pl->valid[r.idx] = 1;
+            } else {
+                r.pl->map.erase(r.pl->key[r.idx]);
+                r.pl->key[r.idx] = 0;
+            }
+        }
+        r.pl->pin[r.idx]--;
+    }
+
+    ~moe_l2_cache() {
+        if (arena) {
+            if (hits + misses) {
+                LLAMA_LOG_INFO("%s: MoE L2: %llu hits / %llu lookups (%.1f%%)\n", __func__,
+                        (unsigned long long) hits, (unsigned long long)(hits+misses),
+                        100.0*(double)hits/(double)(hits+misses));
+            }
+            if (pinned_buf != nullptr) {
+                ggml_backend_buffer_free(pinned_buf);
+            } else {
+                moe_aligned_free(arena);
+            }
+        }
+    }
+};
+
+static moe_l2_cache & moe_l2() { static moe_l2_cache c; return c; }
+
+static inline uint64_t moe_l2_key(uint16_t file_idx, size_t offs) {
+    return ((uint64_t) file_idx << 56) ^ (uint64_t) offs ^ 0x9e3779b97f4a7c15ull;
 }
 
 // runs n_jobs over the I/O thread pool, each thread with its own aligned staging buffer
@@ -497,9 +1002,14 @@ void llama_moe_stream::start_workers_locked() {
         return;
     }
     workers_started = true;
+    if (async_upload && init_staging_pool()) {
+        uploader = std::thread([this]() { uploader_loop(); });
+    } else {
+        free_staging_pool();
+    }
     workers.reserve(n_io_threads);
     for (int32_t i = 0; i < n_io_threads; i++) {
-        workers.emplace_back([this]() { worker_loop(); });
+        workers.emplace_back([this, i]() { worker_loop(i); });
     }
 }
 
@@ -508,54 +1018,33 @@ void llama_moe_stream::start_workers_locked() {
 // Mirror slabs stream async on a private per-device backend with a single stream sync per batch,
 // so the copies pipeline back to back on the bus; file slabs go through the staging buffer and
 // stay synchronous because the buffer is reused per slab
-void llama_moe_stream::worker_loop() {
-    // page-aligned staging (Metal private buffers require page-aligned source + page-multiple
-    // length; O_DIRECT needs the extra head/tail slack for its aligned reads)
-    uint8_t * staging = (uint8_t *) moe_aligned_alloc(max_nb_expert + 2*MOE_STREAM_DIRECT_ALIGN);
+void llama_moe_stream::worker_loop(int32_t wid) {
+    // staging buffer (same as your target already has)
+    uint8_t * staging = (uint8_t *) moe_aligned_alloc(
+        max_nb_expert + 2 * MOE_STREAM_DIRECT_ALIGN);
     GGML_ASSERT(staging != nullptr);
 
-    // async uploads need the buffer to sit in the device's default buffer type; anything else
-    // (host or CPU placed caches) takes the synchronous path
-    std::vector<std::pair<ggml_backend_dev_t, ggml_backend_t>> backends;
-    auto backend_for = [&](ggml_backend_buffer_t buf) -> ggml_backend_t {
-        ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(buf);
-        ggml_backend_dev_t         dev  = ggml_backend_buft_get_device(buft);
-        if (dev == nullptr || ggml_backend_dev_buffer_type(dev) != buft) {
-            return nullptr;
-        }
-        for (const auto & b : backends) {
-            if (b.first == dev) {
-                return b.second;
-            }
-        }
-        ggml_backend_t be = ggml_backend_dev_init(dev, nullptr);
-        backends.emplace_back(dev, be);
-        return be;
-    };
+    while (!q_demand.empty()) {
+        std::vector<llama_moe_stream_work> batch;
 
-    std::vector<llama_moe_stream_work> batch;
-    std::vector<uint8_t>               batch_ok;
-
-    std::unique_lock<std::mutex> lk(mtx);
-    while (true) {
-        cv_work.wait(lk, [&]{ return shutting_down || !q_demand.empty(); });
-        if (shutting_down) {
-            break;
-        }
-
-        batch.clear();
-        while (!q_demand.empty() && batch.size() < MOE_STREAM_UPLOAD_BATCH) {
+        // --- collect batch under the lock ---
+        while (!q_demand.empty()) {
             llama_moe_stream_work w = q_demand.front();
             q_demand.pop_front();
 
-            auto & sl = *w.sl;
+            auto & sl   = *w.sl;
+            const int32_t  w0  = w.widx < 0 ? 0 : w.widx;
+            const int32_t  w1  = w.widx < 0 ? (int32_t) sl.weights.size() : w.widx + 1;
+            const uint32_t bit = w.widx < 0 ? sl.weights_mask() : 1u << w.widx;
+
             if (w.gen != sl.slot_gen[w.slot] ||
                 sl.slot_state[w.slot] != LLAMA_MOE_STREAM_SLOT_LOADING ||
                 sl.slot_expert[w.slot] != w.expert ||
-                sl.slot_claimed[w.slot]) {
-                continue; // stale or duplicate item
+                (sl.slot_claimed[w.slot] & bit) != 0 ||
+                (sl.slot_done[w.slot] & bit) != 0) {
+                continue;
             }
-            sl.slot_claimed[w.slot] = 1;
+            sl.slot_claimed[w.slot] |= bit;
             batch.push_back(w);
         }
         if (batch.empty()) {
@@ -564,16 +1053,24 @@ void llama_moe_stream::worker_loop() {
 
         lk.unlock();
 
+        // --- process the batch (no lock held) ---
         batch_ok.assign(batch.size(), 1);
+
         for (size_t k = 0; k < batch.size(); k++) {
             const auto & w  = batch[k];
             const auto & sl = *w.sl;
-            for (const auto & wt : sl.weights) {
-                const size_t offs_slot = (size_t) w.slot*wt.nb_expert;
+            const int32_t w0 = w.widx < 0 ? 0 : w.widx;
+            const int32_t w1 = w.widx < 0 ? (int32_t) sl.weights.size() : w.widx + 1;
 
+            for (int32_t wi = w0; wi < w1; wi++) {
+                const auto & wt = sl.weights[wi];
+                const size_t offs_slot = (size_t) w.slot * wt.nb_expert;
+                const size_t eoffs     = wt.offs + (size_t) w.expert * wt.nb_expert;
+
+                // host mirror (unchanged from your target)
                 if (wt.host != nullptr && (uint32_t) w.expert >= wt.host_first) {
-                    const uint8_t * data = wt.host + (size_t) (w.expert - wt.host_first)*wt.nb_expert;
-
+                    const uint8_t * data = wt.host +
+                        (size_t)(w.expert - wt.host_first) * wt.nb_expert;
                     ggml_backend_t be = backend_for(wt.cache->buffer);
                     if (be != nullptr) {
                         ggml_backend_tensor_set_async(be, wt.cache, data, offs_slot, wt.nb_expert);
@@ -583,7 +1080,38 @@ void llama_moe_stream::worker_loop() {
                     continue;
                 }
 
-                const uint8_t * data = llama_moe_stream_pread(*files[wt.file_idx], staging, wt.nb_expert, wt.offs + (size_t) w.expert*wt.nb_expert, use_direct_io);
+                // ---- Windows I/O: pick the right per-worker handle ----
+                const uint8_t * data = nullptr;
+#ifdef _WIN32
+                const bool in_band = w.heat >= admit_lo && w.heat <= admit_hi;
+
+                // outside the admission band → bypass the page cache entirely
+                void * h_nb = (!in_band && !h_nobuf.empty())
+                    ? h_nobuf[one_handle ? 0 : wid][wt.file_idx]
+                    : nullptr;
+
+                if (h_nb != nullptr) {
+                    data = llama_moe_stream_pread_nb(
+                        h_nb, staging, wt.nb_expert, eoffs);
+                } else if (!h_rand.empty() && !serial_io) {
+                    // buffered but no sequential heuristics, positional read
+                    data = llama_moe_stream_win_pread(
+                        h_rand[one_handle ? 0 : wid][wt.file_idx],
+                        staging, wt.nb_expert, eoffs) ? staging : nullptr;
+                } else {
+                    // fallback: the new llama_moe_stream_pread already uses
+                    // ReadFile + OVERLAPPED internally, so it is still a
+                    // true positional read (no seek, no global mutex)
+                    data = llama_moe_stream_pread(
+                        *files[wt.file_idx], staging, wt.nb_expert, eoffs,
+                        use_direct_io, serial_io);
+                }
+#else
+                data = llama_moe_stream_pread(
+                    *files[wt.file_idx], staging, wt.nb_expert, eoffs,
+                    use_direct_io, serial_io);
+#endif
+
                 if (data == nullptr) {
                     batch_ok[k] = 0;
                     break;
@@ -592,35 +1120,43 @@ void llama_moe_stream::worker_loop() {
             }
         }
 
+        // sync backends (same as your target)
         for (const auto & b : backends) {
             if (b.second != nullptr) {
                 ggml_backend_synchronize(b.second);
             }
         }
 
+        // --- update state under the lock ---
         lk.lock();
 
         for (size_t k = 0; k < batch.size(); k++) {
             const auto & w  = batch[k];
             auto &       sl = *w.sl;
+            const uint32_t bit = w.widx < 0 ? sl.weights_mask() : 1u << w.widx;
 
-            sl.slot_claimed[w.slot] = 0;
+            sl.slot_claimed[w.slot] &= ~bit;
+
             if (!batch_ok[k]) {
                 load_failed = true;
             } else {
-                sl.slot_state[w.slot] = LLAMA_MOE_STREAM_SLOT_RESIDENT;
+                sl.slot_done[w.slot] |= bit;
+                if (sl.slot_done[w.slot] == sl.weights_mask()) {
+                    sl.slot_state[w.slot] = LLAMA_MOE_STREAM_SLOT_RESIDENT;
+                }
             }
         }
         cv_done.notify_all();
     }
+
     lk.unlock();
 
-    for (const auto & b : backends) {
-        if (b.second != nullptr) {
-            ggml_backend_free(b.second);
-        }
+    // cleanup: same as your target, plus the new staging_buf if you added it
+    if (staging_buf != nullptr) {
+        ggml_backend_buffer_free(staging_buf);
+    } else {
+        moe_aligned_free(staging);
     }
-    moe_aligned_free(staging);
 }
 
 // least valuable evictable slot: empty first, then coldest resident (min route hotness, oldest use
@@ -659,12 +1195,148 @@ void llama_moe_stream::reserve_slot_locked(llama_moe_stream_layer & sl, int32_t 
         sl.expert_slot.erase(sl.slot_expert[slot]);
     }
 
-    sl.slot_expert[slot] = expert;
-    sl.slot_state[slot]  = LLAMA_MOE_STREAM_SLOT_LOADING;
+    sl.slot_expert[slot]  = expert;
+    sl.slot_state[slot]   = LLAMA_MOE_STREAM_SLOT_LOADING;
+    sl.slot_done[slot]    = 0;
+    sl.slot_claimed[slot] = 0;
     sl.slot_gen[slot]++;
     sl.slot_last_use[slot] = ++sl.use_counter;
     sl.expert_slot[expert] = slot;
     sl.seen[expert] = 1;
+}
+
+// windowed counters since the last line, so a warming run and a steady-state run are told apart
+void llama_moe_stream::print_stats_delta() {
+    const int64_t calls = stats.n_calls - dbg_last_call;
+    if (dbg_every <= 0 || calls < dbg_every) {
+        return;
+    }
+    dbg_last_call = stats.n_calls;
+
+    const int64_t hit   = stats.n_hit       - dbg_prev.hit;
+    const int64_t miss  = stats.n_miss      - dbg_prev.miss;
+    const int64_t cold  = stats.n_miss_cold - dbg_prev.cold;
+    const int64_t stall = stats.t_stall_us  - dbg_prev.stall;
+    const int64_t nobuf = stats.n_unbuffered- dbg_prev.nobuf;
+    GGML_UNUSED(nobuf);
+    const int64_t rd    = stats.t_read_us   - dbg_prev.read;
+    const int64_t up    = stats.t_upload_us - dbg_prev.up;
+    const int64_t fast  = stats.n_fast      - dbg_prev.fast;
+    const int64_t med   = stats.n_med       - dbg_prev.med;
+    const int64_t slow  = stats.n_slow      - dbg_prev.slow;
+    const int64_t rmp   = stats.t_remap_us  - dbg_prev.remap;
+    dbg_prev = { stats.n_hit, stats.n_miss, stats.n_miss_cold, stats.t_stall_us,
+                 stats.n_buffered, stats.n_unbuffered, stats.t_read_us, stats.t_upload_us,
+                 stats.n_fast, stats.n_med, stats.n_slow, stats.t_remap_us };
+
+    const int64_t tok = calls/(int64_t) std::max<size_t>(1, std::count_if(layers.begin(), layers.end(),
+                [](const std::unique_ptr<llama_moe_stream_layer> & l) { return l != nullptr; }));
+
+    // the library log callback does not reach llama-server's log file, so write to stderr
+    fprintf(stderr, "moe stream: %4" PRId64 " tok | L1 hit %5.1f%% | miss %5.1f/tok (%4" PRId64 " cold)"
+                    " | remap %6.1f | stall %6.1f | read %6.1f | up %6.1f ms/tok | src %5.1f/%5.1f/%5.1f f/m/s\n",
+            tok, 100.0*(double) hit/(double) std::max<int64_t>(1, hit+miss),
+            (double) miss/(double) std::max<int64_t>(1, tok), cold,
+            rmp   /1000.0/(double) std::max<int64_t>(1, tok),
+            stall /1000.0/(double) std::max<int64_t>(1, tok),
+            rd    /1000.0/(double) std::max<int64_t>(1, tok),
+            up    /1000.0/(double) std::max<int64_t>(1, tok),
+            (double) fast/(double) std::max<int64_t>(1, tok),
+            (double) med /(double) std::max<int64_t>(1, tok),
+            (double) slow/(double) std::max<int64_t>(1, tok));
+    if (moe_l2().arena != nullptr) {
+        const uint64_t h2 = moe_l2().hits, m2 = moe_l2().misses;
+        fprintf(stderr, "moe stream: L2 hit %5.1f%% (%llu / %llu lifetime)\n",
+                100.0*(double) h2/(double) std::max<uint64_t>(1, h2+m2),
+                (unsigned long long) h2, (unsigned long long)(h2+m2));
+    }
+    fflush(stderr);
+}
+
+// A streamed slab can be uploaded straight from the mapped file, which skips the kernel copy a
+// buffered read makes into staging. The offsets come from the loader, so compare one slab read
+// both ways before trusting them - a wrong mapping would quietly upload wrong weights.
+void llama_moe_stream::set_mappings(const llama_mmaps & mappings) {
+#ifndef _WIN32
+    // only Windows keeps the whole view mapped; elsewhere the loader really unmaps the fragments
+    // it did not load, and the streamed experts are among them
+    GGML_UNUSED(mappings);
+    return;
+#else
+    if (!use_mmap_copy || mappings.empty() || use_direct_io) {
+        return;
+    }
+
+    map_addr.assign(files.size(), nullptr);
+    map_size.assign(files.size(), 0);
+    for (size_t i = 0; i < files.size() && i < mappings.size(); i++) {
+        if (mappings[i]) {
+            map_addr[i] = (const uint8_t *) mappings[i]->addr();
+            map_size[i] = mappings[i]->size();
+        }
+    }
+
+    const llama_moe_stream_weight * probe = nullptr;
+    for (const auto & sl : layers) {
+        if (sl && !sl->weights.empty()) {
+            probe = &sl->weights.front();
+            break;
+        }
+    }
+
+    bool ok = probe != nullptr && probe->file_idx < map_addr.size() && map_addr[probe->file_idx] != nullptr;
+    if (ok) {
+        const size_t len = std::min<size_t>(probe->nb_expert, 64*1024);
+        ok = probe->offs + len <= map_size[probe->file_idx];
+        if (ok) {
+            uint8_t * tmp = (uint8_t *) moe_aligned_alloc(len + 2*MOE_STREAM_DIRECT_ALIGN);
+            GGML_ASSERT(tmp != nullptr);
+            const uint8_t * via_read = llama_moe_stream_pread(*files[probe->file_idx], tmp, len, probe->offs, false);
+            ok = via_read != nullptr && memcmp(via_read, map_addr[probe->file_idx] + probe->offs, len) == 0;
+            moe_aligned_free(tmp);
+        }
+    }
+
+    if (!ok) {
+        LLAMA_LOG_WARN("%s: mapped slab does not match a read, uploading from staging instead\n", __func__);
+        map_addr.clear();
+        map_size.clear();
+    }
+
+    if (debug) {
+        fprintf(stderr, "moe stream: mmap upload %s\n", map_addr.empty() ? "off" : "on");
+        fflush(stderr);
+    }
+#endif
+}
+
+std::vector<size_t> llama_moe_stream::slab_sizes() const {
+    std::vector<size_t> out;
+    for (const auto & sl : layers) {
+        if (!sl) {
+            continue;
+        }
+        for (const auto & wt : sl->weights) {
+            if (std::find(out.begin(), out.end(), wt.nb_expert) == out.end()) {
+                out.push_back(wt.nb_expert);
+            }
+        }
+        break; // every streamed layer has the same weight shapes
+    }
+    return out;
+}
+
+ggml_backend_buffer_type_t llama_moe_stream::pinned_buft() const {
+    for (const auto & [buft, ctx] : ctxs) {
+        ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+        if (dev == nullptr) {
+            continue;
+        }
+        if (auto * hb = ggml_backend_dev_host_buffer_type(dev)) {
+            return hb;
+        }
+    }
+    return nullptr;
 }
 
 size_t llama_moe_stream::size_bufs() const {
@@ -704,6 +1376,8 @@ void llama_moe_stream_remap(ggml_tensor * dst, const ggml_tensor * a, int ith, i
     auto * sl  = (llama_moe_stream_layer *) userdata;
     auto * mgr = sl->mgr;
 
+    const int64_t t_remap0 = ggml_time_us();
+
     GGML_ASSERT(a->type == GGML_TYPE_I32);
     GGML_ASSERT(ggml_is_contiguous(a));
     GGML_ASSERT(ggml_are_same_shape(a, dst));
@@ -740,9 +1414,16 @@ void llama_moe_stream_remap(ggml_tensor * dst, const ggml_tensor * a, int ith, i
                 sl->il, sl->uniq.size(), sl->n_slots);
     }
 
+    if (mgr->trace != nullptr) {
+        const int32_t hdr[2] = { sl->il, (int32_t) sl->uniq.size() };
+        fwrite(hdr, sizeof(int32_t), 2, mgr->trace);
+        fwrite(sl->uniq.data(), sizeof(int32_t), sl->uniq.size(), mgr->trace);
+    }
+
     // route hotness for eviction; halved periodically so a formerly-hot expert ages out
     for (const int32_t e : sl->uniq) {
         sat_inc(sl->route_hotness[e]);
+        sat_inc(sl->route_total[e]);
     }
     if (mgr->hot_decay_interval > 0 && mgr->stats.n_calls % mgr->hot_decay_interval == 0) {
         for (auto & sl2 : mgr->layers) {
@@ -752,6 +1433,44 @@ void llama_moe_stream_remap(ggml_tensor * dst, const ggml_tensor * a, int ith, i
                 }
             }
         }
+    }
+
+    // Ask the OS for every slab this call will miss on, in one batched call, before any worker
+    // starts uploading. The upload reads the mapped file, so a slab still on disk would otherwise
+    // be faulted in page by page while a worker blocks on it; one PrefetchVirtualMemory turns that
+    // into concurrent large reads. Residency can change while the lock is dropped - this only
+    // changes when the I/O starts, never which experts get computed.
+    if (!mgr->map_addr.empty()) {
+        mgr->pf_ranges.clear();
+        for (const int32_t e : sl->uniq) {
+            if (sl->expert_slot.find(e) != sl->expert_slot.end()) {
+                continue;
+            }
+            for (const auto & wt : sl->weights) {
+                const uint8_t * base = mgr->map_addr[wt.file_idx];
+                if (base != nullptr) {
+                    mgr->pf_ranges.push_back({ (void *) (base + wt.offs + (size_t) e*wt.nb_expert), wt.nb_expert });
+                }
+            }
+        }
+        if (!mgr->pf_ranges.empty()) {
+            lk.unlock();
+            llama_prefetch(mgr->pf_ranges);
+            lk.lock();
+        }
+    }
+
+    // MEASUREMENT ONLY. Maps every requested expert onto whatever is already in slot i and
+    // never loads anything, so a run measures the graph and GPU time with the expert stall
+    // removed. The output is garbage by construction - this exists to size the floor that no
+    // amount of I/O work can get under. LLAMA_MOE_STREAM_NOWAIT=1.
+    static const bool nowait = std::getenv("LLAMA_MOE_STREAM_NOWAIT") != nullptr;
+    if (nowait) {
+        for (int64_t i = 0; i < n; i++) {
+            out[i] = (int32_t) (ids[i] % (int32_t) sl->n_slots);
+        }
+        mgr->stats.t_remap_us += ggml_time_us() - t_remap0;
+        return;
     }
 
     // classify the touched experts; reserve and enqueue demand loads in deterministic order
@@ -764,8 +1483,7 @@ void llama_moe_stream_remap(ggml_tensor * dst, const ggml_tensor * a, int ith, i
         if (it != sl->expert_slot.end()) {
             const int32_t s = it->second;
             if (sl->slot_state[s] == LLAMA_MOE_STREAM_SLOT_LOADING) {
-                mgr->q_demand.push_back({ sl, e, s, sl->slot_gen[s] });
-                mgr->cv_work.notify_one();
+                mgr->enqueue_weights_locked(*sl, e, s);
                 waited = true;
             }
             mgr->stats.n_hit++;
@@ -784,8 +1502,7 @@ void llama_moe_stream_remap(ggml_tensor * dst, const ggml_tensor * a, int ith, i
                 mgr->stats.n_miss_cold++;
             }
             mgr->reserve_slot_locked(*sl, e, v);
-            mgr->q_demand.push_back({ sl, e, v, sl->slot_gen[v] });
-            mgr->cv_work.notify_one();
+            mgr->enqueue_weights_locked(*sl, e, v);
             mgr->stats.n_miss++;
             waited = true;
             sl->keep[v] = 1;
@@ -817,6 +1534,15 @@ void llama_moe_stream_remap(ggml_tensor * dst, const ggml_tensor * a, int ith, i
         sl->slot_last_use[s] = ++sl->use_counter;
         out[i] = s;
     }
+
+    mgr->stats.t_remap_us += ggml_time_us() - t_remap0;
+
+    if (mgr->heat_save_every > 0 && mgr->stats.n_calls - mgr->heat_last_save >= mgr->heat_save_every) {
+        mgr->heat_last_save = mgr->stats.n_calls;
+        mgr->save_heat();
+    }
+
+    mgr->print_stats_delta();
 }
 
 // stable per-wave userdata; grows lazily and records the per-wave expert capacity (set at build)
@@ -913,8 +1639,7 @@ void llama_moe_stream::stage_wave_locked(std::unique_lock<std::mutex> & lk, llam
                 // already in the cache (resident, or still loading from the previous wave's preload)
                 const int32_t s = it->second;
                 if (sl.slot_state[s] == LLAMA_MOE_STREAM_SLOT_LOADING) {
-                    q_demand.push_back({ &sl, e, s, sl.slot_gen[s] }); // promote to demand, wait for it
-                    cv_work.notify_one();
+                    enqueue_weights_locked(sl, e, s); // promote to demand, wait for it
                     waited = true;
                 } else {
                     stats.n_preload_ready++; // resident from the previous wave's preload
@@ -935,8 +1660,7 @@ void llama_moe_stream::stage_wave_locked(std::unique_lock<std::mutex> & lk, llam
                     stats.n_miss_cold++;
                 }
                 reserve_slot_locked(sl, e, v);
-                q_demand.push_back({ &sl, e, v, sl.slot_gen[v] });
-                cv_work.notify_one();
+                enqueue_weights_locked(sl, e, v);
                 stats.n_miss++;
                 waited = true;
                 sl.keep[v] = 1;
@@ -962,8 +1686,7 @@ void llama_moe_stream::stage_wave_locked(std::unique_lock<std::mutex> & lk, llam
             }
             reserve_slot_locked(sl, e, v);
             sl.keep[v] = 1;
-            q_demand.push_back({ &sl, e, v, sl.slot_gen[v] });
-            cv_work.notify_one();
+            enqueue_weights_locked(sl, e, v);
             stats.n_preload_issued++;
         }
     }

@@ -316,7 +316,11 @@ static bool llama_prepare_model_devices(const llama_model_params & params, llama
 static std::pair<int, llama_model *> llama_model_load(struct gguf_context * metadata, llama_model_set_tensor_data_t set_tensor_data, void * set_tensor_data_ud,
         const std::string & fname, std::vector<std::string> & splits, FILE * file, llama_model_params & params) {
     try {
-        if (params.moe_stream && (params.load_mode == LLAMA_LOAD_MODE_MMAP ||
+        // LLAMA_MOE_STREAM_KEEP_MMAP=1 keeps mmap on, so the OS page cache acts as an
+        // L2 behind the VRAM expert cache. Only safe when RAM can hold a useful slice.
+        const char * keep_mmap_env = getenv("LLAMA_MOE_STREAM_KEEP_MMAP");
+        const bool keep_mmap = keep_mmap_env && atoi(keep_mmap_env) != 0;
+        if (params.moe_stream && !keep_mmap && (params.load_mode == LLAMA_LOAD_MODE_MMAP ||
                                   params.load_mode == LLAMA_LOAD_MODE_MMAP_MLOCK ||
                                   params.load_mode == LLAMA_LOAD_MODE_AUTO)) {
             // mmap prefetches the whole file into RAM (MAP_POPULATE / MADV_WILLNEED), which loads
