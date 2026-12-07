@@ -333,6 +333,7 @@ jobs:
       - name: Install Ninja
         run: |
           choco install ninja
+          choco install llvm --upgrade -y
 
       - name: ccache
         uses: ggml-org/ccache-action@v1.2.24
