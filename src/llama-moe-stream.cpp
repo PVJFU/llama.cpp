@@ -1859,3 +1859,435 @@ void llama_moe_stream_wave_mask(ggml_tensor * dst, int ith, int nth, void * user
         out[i] = sl->expert_wave[ids[i]] == (uint8_t) w ? 1.0f : 0.0f;
     }
 }
+
+// Ranked expert ids per layer. Text so it can be inspected and hand-edited; it is tiny
+// (a few hundred KiB) and written once at shutdown.
+void llama_moe_stream::save_heat() const {
+    if (heat_path.empty()) {
+        return;
+    }
+    // write-then-rename: a kill partway through a save must not leave a truncated ranking
+    const std::string tmp = heat_path + ".tmp";
+    FILE * f = fopen(tmp.c_str(), "w");
+    if (f == nullptr) {
+        LLAMA_LOG_WARN("%s: cannot write expert heat to %s\n", __func__, tmp.c_str());
+        return;
+    }
+    fprintf(f, "moe_heat 2\n");
+
+    std::vector<int32_t> order;
+    for (size_t il = 0; il < layers.size(); il++) {
+        const auto & sl = layers[il];
+        if (!sl) {
+            continue;
+        }
+        order.resize(sl->n_expert);
+        for (uint32_t e = 0; e < sl->n_expert; e++) {
+            order[e] = (int32_t) e;
+        }
+        // ranked by the undecayed count: the warm order should be "most used", not "most
+        // recently used", and the decayed value drops rare-but-real experts to 0, which is
+        // what capped how deep a page-cache warm could go.
+        std::sort(order.begin(), order.end(), [&](int32_t a, int32_t b) {
+            if (sl->route_total[a] != sl->route_total[b]) {
+                return sl->route_total[a] > sl->route_total[b];
+            }
+            return sl->route_hotness[a] > sl->route_hotness[b];
+        });
+
+        size_t n = 0;
+        while (n < order.size() && sl->route_total[order[n]] > 0) {
+            n++;
+        }
+        fprintf(f, "L %zu %zu\n", il, n);
+        for (size_t i = 0; i < n; i++) {
+            fprintf(f, "%d %u %u\n", order[i], sl->route_hotness[order[i]], sl->route_total[order[i]]);
+        }
+    }
+    fclose(f);
+
+    std::remove(heat_path.c_str()); // rename does not replace on Windows
+    if (std::rename(tmp.c_str(), heat_path.c_str()) != 0) {
+        LLAMA_LOG_WARN("%s: cannot move %s into place\n", __func__, tmp.c_str());
+        return;
+    }
+    if (debug) {
+        fprintf(stderr, "moe stream: wrote expert heat to %s\n", heat_path.c_str());
+        fflush(stderr);
+    }
+}
+
+void llama_moe_stream::free_staging_pool() {
+    if (staging_buf != nullptr) {
+        ggml_backend_buffer_free(staging_buf);
+        staging_buf = nullptr;
+    }
+    staging_base = nullptr;
+    staging_free.clear();
+    n_staging = 0;
+}
+
+void llama_moe_stream::close_hot_file() {
+#ifdef _WIN32
+    if (hot_locked && host_unlock != nullptr && hot_base != nullptr) {
+        host_unlock(hot_base);
+    }
+    if (hot_base != nullptr) {
+        UnmapViewOfFile(hot_base);
+    }
+    if (hot_map != nullptr) {
+        CloseHandle((HANDLE) hot_map);
+    }
+    if (hot_file != nullptr) {
+        CloseHandle((HANDLE) hot_file);
+    }
+#endif
+    hot_base = nullptr;
+    hot_map  = nullptr;
+    hot_file = nullptr;
+    hot_locked = false;
+    hot_index.clear();
+}
+
+void llama_moe_stream::open_hot_file() {
+    if (hot_path.empty()) {
+        return;
+    }
+#ifdef _WIN32
+    if (host_lock == nullptr) {
+        LLAMA_LOG_WARN("%s: backend cannot page-lock host memory, hot file disabled\n", __func__);
+        return;
+    }
+    const std::string ipath = hot_path + ".idx";
+    FILE * ix = fopen(ipath.c_str(), "r");
+    if (ix == nullptr) {
+        LLAMA_LOG_WARN("%s: no index at %s, hot file disabled\n", __func__, ipath.c_str());
+        return;
+    }
+    char magic[16] = {};
+    int  ver = 0;
+    long long n_slabs = 0;
+    if (fscanf(ix, "%15s %d %lld", magic, &ver, &n_slabs) != 3 ||
+            strcmp(magic, "moe_hot") != 0 || ver != 2) {
+        LLAMA_LOG_WARN("%s: %s is not a v2 hot index\n", __func__, ipath.c_str());
+        fclose(ix);
+        return;
+    }
+    hot_index.reserve((size_t) n_slabs*2);
+    for (long long k = 0; k < n_slabs; k++) {
+        long long fi = 0, src = 0, nb = 0, ho = 0;
+        if (fscanf(ix, " %lld %lld %lld %lld", &fi, &src, &nb, &ho) != 4) {
+            break;
+        }
+        hot_index[((uint64_t) (uint16_t) fi << 48) | (uint64_t) src] = (size_t) ho;
+    }
+    fclose(ix);
+
+    // READ-WRITE on purpose: a read-only mapping cannot be page-locked on this platform.
+    // Nothing ever writes through it.
+    HANDLE fh = CreateFileA(hot_path.c_str(), GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (fh == INVALID_HANDLE_VALUE) {
+        LLAMA_LOG_WARN("%s: cannot open %s read-write (%lu), hot file disabled\n",
+                __func__, hot_path.c_str(), GetLastError());
+        hot_index.clear();
+        return;
+    }
+    LARGE_INTEGER sz = {};
+    GetFileSizeEx(fh, &sz);
+    HANDLE mh = CreateFileMappingA(fh, nullptr, PAGE_READWRITE, 0, 0, nullptr);
+    if (mh == nullptr) {
+        CloseHandle(fh);
+        LLAMA_LOG_WARN("%s: CreateFileMapping failed (%lu), hot file disabled\n", __func__, GetLastError());
+        hot_index.clear();
+        return;
+    }
+    void * base = MapViewOfFile(mh, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, 0);
+    if (base == nullptr) {
+        CloseHandle(mh);
+        CloseHandle(fh);
+        LLAMA_LOG_WARN("%s: MapViewOfFile failed (%lu), hot file disabled\n", __func__, GetLastError());
+        hot_index.clear();
+        return;
+    }
+
+    const int64_t t0 = ggml_time_us();
+    // page it in before locking, in parallel - the lock itself will not do the I/O for us
+    {
+        const size_t total = (size_t) sz.QuadPart;
+        const int32_t nthr = std::max(1, n_io_threads);
+        std::atomic<size_t> next{0};
+        const size_t CHUNK = 64ull << 20;
+        std::vector<std::thread> ts;
+        std::atomic<uint64_t> sink{0};
+        for (int32_t t = 0; t < nthr; t++) {
+            ts.emplace_back([&]() {
+                uint64_t acc = 0;
+                for (;;) {
+                    const size_t o = next.fetch_add(CHUNK);
+                    if (o >= total) {
+                        break;
+                    }
+                    const size_t end = std::min(total, o + CHUNK);
+                    for (size_t q = o; q < end; q += 4096) {
+                        acc += ((const volatile uint8_t *) base)[q];
+                    }
+                }
+                sink += acc;
+            });
+        }
+        for (auto & th : ts) {
+            th.join();
+        }
+    }
+    const double t_touch = (ggml_time_us() - t0)/1e6;
+
+    const int64_t t1 = ggml_time_us();
+    if (!host_lock(base, (size_t) sz.QuadPart)) {
+        UnmapViewOfFile(base);
+        CloseHandle(mh);
+        CloseHandle(fh);
+        LLAMA_LOG_WARN("%s: could not page-lock %.2f GiB, hot file disabled\n",
+                __func__, sz.QuadPart/1073741824.0);
+        hot_index.clear();
+        return;
+    }
+    hot_base   = base;
+    hot_size   = (size_t) sz.QuadPart;
+    hot_file   = fh;
+    hot_map    = mh;
+    hot_locked = true;
+    LLAMA_LOG_INFO("%s: hot expert file %.2f GiB, %zu experts, paged in %.1fs, locked in %.1fs\n",
+            __func__, hot_size/1073741824.0, hot_index.size(), t_touch, (ggml_time_us() - t1)/1e6);
+#else
+    LLAMA_LOG_WARN("%s: hot expert file is Windows-only for now\n", __func__);
+#endif
+}
+
+void llama_moe_stream::warm_from_heat() {
+    FILE * f = fopen(heat_path.c_str(), "r");
+    if (f == nullptr) {
+        if (debug) {
+            fprintf(stderr, "moe stream: no heat file at %s, starting cold\n", heat_path.c_str());
+            fflush(stderr);
+        }
+        return;
+    }
+
+    char magic[32] = {};
+    int  version   = 0;
+    if (fscanf(f, "%31s %d", magic, &version) != 2 || strcmp(magic, "moe_heat") != 0 ||
+            (version != 1 && version != 2)) {
+        LLAMA_LOG_WARN("%s: %s is not a v1/v2 heat file\n", __func__, heat_path.c_str());
+        fclose(f);
+        return;
+    }
+
+    struct heat_entry { int32_t e; uint32_t h; uint32_t tot; };
+    std::vector<std::vector<heat_entry>> ranked(layers.size());
+    size_t il = 0, n = 0;
+    while (fscanf(f, " L %zu %zu", &il, &n) == 2) {
+        if (il >= layers.size()) {
+            break;
+        }
+        ranked[il].reserve(n);
+        for (size_t i = 0; i < n; i++) {
+            int32_t  e = -1;
+            uint32_t h = 0, tot = 0;
+            if (fscanf(f, " %d %u", &e, &h) != 2) {
+                break;
+            }
+            if (version >= 2 && fscanf(f, " %u", &tot) != 1) {
+                break;
+            }
+            // seed eviction with something non-zero even where the decayed heat aged
+            // out, or the warm set is evicted again within ~30 tokens
+            if (h == 0 && tot > 0) {
+                h = 1;
+            }
+            if (e >= 0) {
+                ranked[il].push_back({ e, h, tot > 0 ? tot : h });
+            }
+        }
+    }
+    fclose(f);
+
+    const int64_t t0 = ggml_time_us();
+    size_t n_slots_filled = 0;
+    {
+        std::unique_lock<std::mutex> lk(mtx);
+        start_workers_locked();
+        for (size_t i = 0; i < layers.size(); i++) {
+            auto & sl = layers[i];
+            if (!sl || ranked[i].empty()) {
+                continue;
+            }
+            // eviction ranks by route_hotness first, so a cache warmed without it would be
+            // thrown away by the first few misses
+            for (const auto & r : ranked[i]) {
+                if ((uint32_t) r.e < sl->n_expert) {
+                    sl->route_hotness[r.e] = r.h;
+                    // also the undecayed count, so the page-cache admission band treats a
+                    // warmed expert as known rather than as a first-ever touch
+                    sl->route_total[r.e] = r.tot;
+                }
+            }
+
+            const size_t want = std::min<size_t>(ranked[i].size(), sl->n_slots);
+            for (size_t k = want; k-- > 0; ) {
+                const int32_t e = ranked[i][k].e;
+                if ((uint32_t) e >= sl->n_expert || sl->expert_slot.count(e)) {
+                    continue;
+                }
+                const int32_t slot = (int32_t) k;
+                reserve_slot_locked(*sl, e, slot);
+                enqueue_weights_locked(*sl, e, slot);
+                n_slots_filled++;
+            }
+        }
+        // the graph has not run yet, so nothing can be evicted out from under us
+        cv_done.wait(lk, [&]{
+            if (load_failed) {
+                return true;
+            }
+            for (const auto & sl : layers) {
+                if (!sl) {
+                    continue;
+                }
+                for (uint32_t s = 0; s < sl->n_slots; s++) {
+                    if (sl->slot_state[s] == LLAMA_MOE_STREAM_SLOT_LOADING) {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        });
+    }
+
+    // Beyond the device cache, read further down each ranking with ordinary buffered reads so
+    // the slabs end up on the standby list. This is what the demand misses would otherwise
+    // spend hundreds of tokens doing.
+    // Warming is itself an I/O job, so it uses the same per-worker handles as the loader:
+    // on one shared handle this loop ran at ~1 GB/s and a 16 GiB warm was unaffordable.
+    std::atomic<size_t> warmed_a{0};
+    const size_t budget = (size_t) (warm_extra_gb * 1024.0*1024.0*1024.0);
+    if (budget > 0) {
+        struct warm_item { uint16_t file_idx; size_t offs; size_t len; };
+        std::vector<warm_item> items;
+        size_t planned = 0;
+        for (size_t k = 0; planned < budget; k++) {
+            bool any = false;
+            for (size_t i2 = 0; i2 < layers.size() && planned < budget; i2++) {
+                auto & sl = layers[i2];
+                if (!sl) {
+                    continue;
+                }
+                const size_t idx = sl->n_slots + k;
+                if (idx >= ranked[i2].size()) {
+                    continue;
+                }
+                any = true;
+                const int32_t e = ranked[i2][idx].e;
+                for (const auto & wt : sl->weights) {
+                    items.push_back({ wt.file_idx, wt.offs + (size_t) e*wt.nb_expert, wt.nb_expert });
+                    planned += wt.nb_expert;
+                }
+            }
+            if (!any) {
+                break;
+            }
+        }
+
+        // Warm coldest-first. The page cache holds less than the full ranking, so reading
+        // hottest-first means the hottest slabs are the ones the rest of the warm evicts -
+        // the warm would end up holding exactly the wrong half of what it read.
+        std::reverse(items.begin(), items.end());
+
+        const int32_t nthr = std::max(1, n_io_threads);
+        std::atomic<size_t> next{0};
+        std::vector<std::thread> ts;
+        for (int32_t t = 0; t < nthr; t++) {
+            ts.emplace_back([&, t]() {
+                uint8_t * buf = (uint8_t *) moe_aligned_alloc(max_nb_expert + 2*MOE_STREAM_DIRECT_ALIGN);
+                if (buf == nullptr) {
+                    return;
+                }
+                for (;;) {
+                    const size_t k = next.fetch_add(1);
+                    if (k >= items.size()) {
+                        break;
+                    }
+                    const auto & it = items[k];
+                    bool ok = false;
+#ifdef _WIN32
+                    if (!h_rand.empty()) {
+                        ok = llama_moe_stream_win_pread(h_rand[t % (int32_t) h_rand.size()][it.file_idx],
+                                                        buf, it.len, it.offs);
+                    } else
+#endif
+                    {
+                        ok = llama_moe_stream_pread(*files[it.file_idx], buf, it.len, it.offs, false) != nullptr;
+                    }
+                    if (ok) {
+                        warmed_a.fetch_add(it.len, std::memory_order_relaxed);
+                    }
+                }
+                moe_aligned_free(buf);
+            });
+        }
+        for (auto & th : ts) {
+            th.join();
+        }
+    }
+    const size_t warmed = warmed_a.load();
+
+    if (debug) {
+        fprintf(stderr, "moe stream: warmed %zu device slots + %.2f GiB into the page cache in %.1f s\n",
+                n_slots_filled, (double) warmed/(1024.0*1024.0*1024.0),
+                (ggml_time_us() - t0)/1e6);
+        fflush(stderr);
+    }
+}
+
+bool llama_moe_stream::init_staging_pool() {
+    if (h2d_async == nullptr || h2d_sync == nullptr) {
+        return false;
+    }
+    auto * host_buft = pinned_buft();
+    if (host_buft == nullptr) {
+        return false;
+    }
+    // Enough slabs that every worker can hold one while the uploader still has a queue to
+    // drain; too few and the workers block on the pool instead of reading ahead.
+    n_staging      = std::max(16, 3*std::max(1, n_io_threads));
+    staging_stride = (max_nb_expert + 2*MOE_STREAM_DIRECT_ALIGN + 4095) & ~(size_t) 4095;
+    staging_buf    = ggml_backend_buft_alloc_buffer(host_buft, staging_stride*(size_t) n_staging);
+    if (staging_buf == nullptr) {
+        n_staging = 0;
+        return false;
+    }
+    staging_base = (uint8_t *) ggml_backend_buffer_get_base(staging_buf);
+    if (((uintptr_t) staging_base) % MOE_STREAM_DIRECT_ALIGN != 0) {
+        ggml_backend_buffer_free(staging_buf);
+        staging_buf  = nullptr;
+        staging_base = nullptr;
+        n_staging    = 0;
+        return false;
+    }
+    staging_free.resize(n_staging);
+    for (int32_t i = 0; i < n_staging; i++) {
+        staging_free[i] = i;
+    }
+    return true;
+}
+
+void llama_moe_stream::enqueue_weights_locked(llama_moe_stream_layer & sl, int32_t expert, int32_t slot) {
+    const int32_t n = split_weights ? (int32_t) sl.weights.size() : 1;
+    for (int32_t i = 0; i < n; i++) {
+        // the admission band keys on the UNDECAYED count: a warmed expert whose decayed
+        // hotness has aged out is still in the page cache, and reading it unbuffered would
+        // go to disk for bytes that are already in RAM
+        q_demand.push_back({ &sl, expert, slot, split_weights ? i : -1, sl.slot_gen[slot], sl.route_total[expert] });
+        cv_work.notify_one();
+    }
+}
