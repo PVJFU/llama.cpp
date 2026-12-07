@@ -351,8 +351,7 @@ jobs:
             -DGGML_NATIVE=OFF ^
             -DGGML_BACKEND_DL=ON ^
             -DGGML_CPU_ALL_VARIANTS=${{ matrix.arch == 'x64' && 'ON' || 'OFF' }} ^
-            -DGGML_OPENMP=ON ^
-            -DGGML_OPENMP_FETCH=ON ^
+            -DGGML_OPENMP=OFF
             ${{ env.CMAKE_ARGS }}
           cmake --build build --config Release
 
