@@ -351,7 +351,8 @@ jobs:
             -DGGML_CPU_ALL_VARIANTS=${{ matrix.arch == 'x64' && 'ON' || 'OFF' }} ^
             -DGGML_OPENMP=ON ^
             -DGGML_OPENMP_FETCH=ON ^
-            -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH ^
+            -DCMAKE_C_FLAGS="-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH" ^
+            -DCMAKE_CXX_FLAGS="-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH" ^
             ${{ env.CMAKE_ARGS }}
           cmake --build build --config Release
 
