@@ -4,9 +4,6 @@ on:
   # only manual triggers due to low-importance of the workflows
   # TODO: for regular runs, provision dedicated self-hosted runners
   workflow_dispatch:
-  # run once every week
-  schedule:
-    - cron: '0 0 * * 0'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.head_ref && github.ref || github.run_id }}
@@ -35,7 +32,7 @@ jobs:
         uses: actions/checkout@v6
 
       #- name: ccache
-      #  uses: ggml-org/ccache-action@v1.2.16
+      #  uses: ggml-org/ccache-action@v1.2.24
       #  with:
       #    key: msys-windows-2025-x64
       #    variant: ccache
